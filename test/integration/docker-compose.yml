@@ -1,0 +1,72 @@
+services:
+  kea3:
+    image: docker.cloudsmith.io/isc/docker/kea-dhcp4:3.0.5
+    container_name: kea-mcp-kea3
+    volumes:
+      - ./runtime/config/kea3-dhcp4.conf:/etc/kea/kea-dhcp4.conf
+      - kea3-leases:/var/lib/kea
+    ports:
+      - "127.0.0.1:${KEA3_API_PORT:-8004}:8004"
+    networks:
+      - net3
+
+  kea2:
+    image: jonasal/kea-dhcp4:2.6.3-alpine
+    container_name: kea-mcp-kea2
+    command: ["-c", "/kea/config/kea-dhcp4.conf"]
+    volumes:
+      - ./runtime/config/kea2-dhcp4.conf:/kea/config/kea-dhcp4.conf
+      - kea2-leases:/kea/leases
+      - kea2-sockets:/kea/sockets
+    networks:
+      - net2
+
+  kea2-ca:
+    image: jonasal/kea-ctrl-agent:2.6.3-alpine
+    container_name: kea-mcp-kea2-ca
+    command: ["-c", "/kea/config/kea-ctrl-agent.conf"]
+    depends_on:
+      - kea2
+    volumes:
+      - ./runtime/config/kea2-ctrl-agent.conf:/kea/config/kea-ctrl-agent.conf
+      - kea2-sockets:/kea/sockets
+    ports:
+      - "127.0.0.1:${KEA2_API_PORT:-8000}:8000"
+    networks:
+      - net2
+
+  client:
+    image: alpine:3.20
+    command: ["/bin/sh", "/client.sh"]
+    cap_add:
+      - NET_RAW
+    depends_on:
+      - kea3
+      - kea2
+    volumes:
+      - ./client.sh:/client.sh:ro
+      - ./udhcp-script.sh:/udhcp-script.sh:ro
+    networks:
+      - net3
+      - net2
+
+volumes:
+  kea3-leases:
+  kea2-leases:
+  kea2-sockets:
+
+networks:
+  net3:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.0.2.0/24
+          ip_range: 192.0.2.0/28
+          gateway: 192.0.2.1
+  net2:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 198.51.100.0/24
+          ip_range: 198.51.100.0/28
+          gateway: 198.51.100.1

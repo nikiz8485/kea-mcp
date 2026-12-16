@@ -1,0 +1,35 @@
+{
+  "name": "kea-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for ISC Kea DHCP",
+  "license": "MIT",
+  "author": "nikiz8485",
+  "type": "module",
+  "bin": {
+    "kea-mcp": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,46 @@
+name: Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Start Kea containers and generate leases
+        env:
+          KEA_E2E_SKIP: "1"
+        run: ./test/integration/up.sh
+
+      - name: Run MCP end-to-end test
+        run: TE="$(mktemp -d)" && node test/integration/mcp-e2e.mjs --transcript "${TE}/e2e-transcript.md"
+
+      - name: Verify live API responses and fixtures
+        run: ./test/integration/capture-fixtures.sh --verify
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose -p kea-mcp-integration -f test/integration/docker-compose.yml logs --no-color || true
+
+      - name: Stop Kea containers
+        if: always()
+        run: ./test/integration/down.sh
