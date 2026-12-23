@@ -34,8 +34,7 @@ Both servers use:
   mounted read-write so `config-write` can persist configuration changes and
   rollback during the end-to-end test.
 - `memfile` lease storage with persistence enabled.
-- `dhcp-socket-type: udp`, so DHCP works over the Docker bridge network
-  without raw sockets.
+- Raw DHCP sockets (Kea's default), so clients without an address get replies.
 - Options 3 (router) and 6 (DNS) for the test subnet.
 
 The `client` service uses Alpine `udhcpc` on all non-loopback interfaces.
@@ -51,7 +50,7 @@ Run from the repository root:
 ```bash
 npm run build
 ./test/integration/up.sh
-./test/integration/capture-fixtures.sh --verify
+./test/integration/capture-fixtures.sh
 ./test/integration/down.sh
 ```
 
@@ -59,8 +58,11 @@ npm run build
 `dist/index.js` exists (set `KEA_E2E_SKIP=1` to skip it). The script starts the
 MCP server over stdio with a temporary config pointing at the Compose servers
 and checks `kea_servers`, `kea_status`, `kea_lease_find`, `kea_subnets`
-utilization, `kea_find_free_ip`, reservation dry run/apply/delete, config plan
-rejection of an invalid change, and valid plan/apply/rollback. It prints a
+utilization, `kea_find_free_ip`, reservation dry run/apply/update/delete,
+config plan rejection of an invalid change, and plan/apply/rollback for a global
+lifetime change, a lifetime change of subnet 1 only and a new subnet. Every
+`kea_config_apply` result must report `verify.hashMatches: true`. Set `KEA3_URL`
+or `KEA2_URL` to an empty string to skip that server. It prints a
 readable transcript and accepts `--transcript <path>` to save it with the
 password redacted:
 
@@ -92,8 +94,10 @@ containing `password`, `secret`, `token`, or `key`) are replaced with
 
 `capture-fixtures.sh --verify` does not modify repository files. It captures
 all commands into a temporary directory, checks JSON parsing, redaction, and
-the expected results for `config-test`, and validates committed fixture files
-when they exist. This mode is used by the CI workflow.
+the expected results for `config-test`, and validates fixture files under
+`test/fixtures/kea/` when they exist (they are not committed). The CI workflow
+runs the capture without `--verify` and uploads `test/fixtures/kea` and the
+end-to-end transcript as the `kea-integration-output` artifact.
 
 Note: `docs/e2e-transcript.md` in this checkout was generated over stdio
 against local mock Kea endpoints because Docker was unavailable in that

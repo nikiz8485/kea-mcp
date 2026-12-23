@@ -3,11 +3,15 @@ import { z } from "zod";
 import { resolveServerName } from "../config.js";
 import { applyConfigWithRollback, saveBackup } from "../kea/configflow.js";
 import {
+  allSubnets,
   daemonConfig,
   fetchConfigArguments,
   findLeaseRecords,
+  hasHostsDatabase,
+  hostCmdsAvailable,
   listSubnetReservations,
   normalizeLease,
+  sameReservation,
   subnetConfigs,
   type ToolService,
 } from "../kea/data.js";
@@ -59,17 +63,17 @@ function normalizeReservation(entry: Record<string, unknown>): Record<string, un
   return out;
 }
 
-function buildRecord(
-  subnetId: number,
-  fields: {
-    ip?: string;
-    mac?: string;
-    hostname?: string;
-    duid?: string;
-    clientId?: string;
-  },
-): Record<string, unknown> {
-  const record: Record<string, unknown> = { "subnet-id": subnetId };
+type ReservationFields = {
+  ip?: string;
+  mac?: string;
+  hostname?: string;
+  duid?: string;
+  clientId?: string;
+};
+
+/** Builds the Kea reservation fields; "subnet-id" is added only for host_cmds commands. */
+function buildFields(fields: ReservationFields): Record<string, unknown> {
+  const record: Record<string, unknown> = {};
   if (fields.ip !== undefined) record["ip-address"] = fields.ip;
   if (fields.mac !== undefined) record["hw-address"] = normalizeMac(fields.mac);
   if (fields.hostname !== undefined) record.hostname = fields.hostname;
@@ -194,14 +198,14 @@ async function computeConflicts(
   exclude?: Record<string, unknown>,
 ): Promise<string[]> {
   const conflicts: string[] = [];
-  const excludeKey = exclude !== undefined ? stableStringify(exclude) : undefined;
   const others = reservations.filter(
-    (entry) => excludeKey === undefined || stableStringify(entry) !== excludeKey,
+    (entry) => exclude === undefined || !sameReservation(entry, exclude),
   );
   const ip = typeof record["ip-address"] === "string" ? record["ip-address"] : undefined;
   const mac =
     typeof record["hw-address"] === "string" ? normalizeMac(record["hw-address"]) : undefined;
-  const hostname = typeof record.hostname === "string" ? record.hostname : undefined;
+  const hostname =
+    typeof record.hostname === "string" && record.hostname.length > 0 ? record.hostname : undefined;
   const duid = typeof record.duid === "string" ? record.duid : undefined;
 
   if (ip === undefined) conflicts.push("reservation has no ip-address");
@@ -256,36 +260,31 @@ async function computeConflicts(
   return conflicts;
 }
 
+/** reservation-del accepts {subnet-id, ip-address} or {subnet-id, identifier-type, identifier}. */
 function buildDeleteArgs(
   subnetId: number,
-  identify: Record<string, unknown>,
+  target: Record<string, unknown>,
 ): Record<string, unknown> {
-  const order = ["ip-address", "hw-address", "hostname", "duid"];
-  for (const key of order) {
-    if (identify[key] !== undefined) {
-      return { "subnet-id": subnetId, [key]: identify[key] };
+  if (typeof target["ip-address"] === "string") {
+    return { "subnet-id": subnetId, "ip-address": target["ip-address"] };
+  }
+  for (const type of ["hw-address", "duid", "client-id", "circuit-id", "flex-id"]) {
+    const value = target[type];
+    if (typeof value === "string" && value.length > 0) {
+      return { "subnet-id": subnetId, "identifier-type": type, identifier: value };
     }
   }
-  throw new Error("identify needs at least one of ip, mac, hostname or duid");
+  throw new Error("the reservation has neither an ip-address nor a client identifier to delete it by");
 }
 
-function locateReservationArrays(
-  doc: Record<string, unknown>,
+function reservationLocation(
   service: ToolService,
   subnetId: number,
-): { subnetArray: Record<string, unknown>; topArray: Record<string, unknown>[] | undefined } {
-  const daemon = daemonConfig(doc, service);
-  const key = service === "dhcp4" ? "subnet4" : "subnet6";
-  const subnets = asRecordArray(daemon[key]);
-  const subnetRaw = subnets.find((entry) => Number(entry.id) === subnetId);
-  if (subnetRaw === undefined) throw new Error(`subnet ${subnetId} not found in configuration`);
-  if (!Array.isArray(subnetRaw.reservations)) subnetRaw.reservations = [];
-  const topArray = Array.isArray(daemon.reservations)
-    ? (daemon.reservations as Record<string, unknown>[])
-    : undefined;
-  return { subnetArray: subnetRaw, topArray };
+): string {
+  return `${daemonKeyName(service)}.${service === "dhcp4" ? "subnet4" : "subnet6"}[id=${subnetId}].reservations`;
 }
 
+/** Edits the reservations array of the subnet inside a cloned configuration document. */
 function mutateConfigReservations(
   configDoc: Record<string, unknown>,
   service: ToolService,
@@ -295,41 +294,32 @@ function mutateConfigReservations(
   record: Record<string, unknown> | undefined,
 ): { doc: Record<string, unknown>; location: string } {
   const doc = cloneJson(configDoc);
-  const { subnetArray, topArray } = locateReservationArrays(doc, service, subnetId);
-  const subnetReservations = subnetArray.reservations as Record<string, unknown>[];
-  const topReservations = asRecordArray(topArray);
-  const targetKey = target !== undefined ? stableStringify(target) : undefined;
+  const subnetRaw = allSubnets(daemonConfig(doc, service), service).find(
+    (entry) => Number(entry.id) === subnetId,
+  );
+  if (subnetRaw === undefined) throw new Error(`subnet ${subnetId} not found in configuration`);
+  if (!Array.isArray(subnetRaw.reservations)) subnetRaw.reservations = [];
+  const reservations = subnetRaw.reservations as Record<string, unknown>[];
+  const location = reservationLocation(service, subnetId);
 
   if (action === "add") {
     if (record === undefined) throw new Error("missing reservation record");
-    subnetReservations.push(cloneJson(record));
-    return { doc, location: `${service === "dhcp4" ? "Dhcp4.subnet4" : "Dhcp6.subnet6"}[id=${subnetId}].reservations` };
+    reservations.push(cloneJson(record));
+    return { doc, location };
   }
-  if (action === "update" && record === undefined) {
-    throw new Error("missing updated reservation record");
+  if (target === undefined) throw new Error("missing reservation target");
+  const targetKey = stableStringify(target);
+  const index = reservations.findIndex((entry) => stableStringify(entry) === targetKey);
+  if (index < 0) {
+    throw new Error("reservation no longer exists in the configuration; run the dry run again");
   }
-  const updatedRecord = record as Record<string, unknown>;
-
-  const findIndex = (list: Record<string, unknown>[]): number =>
-    targetKey === undefined
-      ? -1
-      : list.findIndex((entry) => stableStringify(entry) === targetKey);
-
-  let index = findIndex(subnetReservations);
-  if (index >= 0) {
-    if (action === "update") subnetReservations[index] = cloneJson(updatedRecord);
-    else subnetReservations.splice(index, 1);
-    return { doc, location: `${service === "dhcp4" ? "Dhcp4.subnet4" : "Dhcp6.subnet6"}[id=${subnetId}].reservations` };
+  if (action === "update") {
+    if (record === undefined) throw new Error("missing updated reservation record");
+    reservations[index] = cloneJson(record);
+  } else {
+    reservations.splice(index, 1);
   }
-  if (topArray !== undefined && topReservations.length > 0) {
-    index = findIndex(topReservations);
-    if (index >= 0) {
-      if (action === "update") topReservations[index] = cloneJson(updatedRecord);
-      else topReservations.splice(index, 1);
-      return { doc, location: `${service === "dhcp4" ? "Dhcp4" : "Dhcp6"}.reservations` };
-    }
-  }
-  throw new Error("reservation no longer exists in the configuration; run the dry run again");
+  return { doc, location };
 }
 
 interface ApplyReservationParams {
@@ -338,13 +328,7 @@ interface ApplyReservationParams {
   serverName: string;
   service: ToolService;
   subnetId: number;
-  desiredFields?: {
-    ip?: string;
-    mac?: string;
-    hostname?: string;
-    duid?: string;
-    clientId?: string;
-  };
+  desiredFields?: ReservationFields;
   identifyInput?: { ip?: string; mac?: string; hostname?: string; duid?: string };
   dryRun: boolean;
   confirmToken?: string;
@@ -363,6 +347,7 @@ function summarizeOutcome(outcome: Awaited<ReturnType<typeof applyConfigWithRoll
           verify: {
             statusOk: outcome.verify.statusOk,
             hashMatches: outcome.verify.hashMatches,
+            method: outcome.verify.method,
             ...(outcome.verify.error !== undefined ? { error: outcome.verify.error } : {}),
           },
         }
@@ -382,45 +367,54 @@ async function handleReservationWrite(
   const configDoc = await fetchConfigArguments(client, service);
   const subnet = locateSubnet(ctx, serverName, service, subnetId, configDoc);
 
-  const desired =
-    action === "delete"
-      ? undefined
-      : buildRecord(subnetId, params.desiredFields ?? {});
+  const fields =
+    action === "delete" ? undefined : buildFields(params.desiredFields ?? {});
   const identify =
     params.identifyInput !== undefined ? buildIdentify(params.identifyInput) : undefined;
   if (action !== "add" && (identify === undefined || Object.keys(identify).length === 0)) {
     throw new Error(`${action} needs an identify object with ip, mac, hostname or duid`);
   }
-  if (action === "add" && desired !== undefined) {
-    if (typeof desired["ip-address"] !== "string" || desired["ip-address"].length === 0) {
+  if (action === "add" && fields !== undefined) {
+    if (typeof fields["ip-address"] !== "string" || fields["ip-address"].length === 0) {
       throw new Error("reservation-add needs an ip address");
     }
     if (
-      typeof desired["hw-address"] !== "string" &&
-      typeof desired.duid !== "string" &&
-      typeof desired["client-id"] !== "string"
+      typeof fields["hw-address"] !== "string" &&
+      typeof fields.duid !== "string" &&
+      typeof fields["client-id"] !== "string"
     ) {
       throw new Error("reservation needs at least one client identifier: mac, duid or clientId");
     }
   }
 
-  const snapshot = await takeStateSnapshot(
-    client,
-    service,
-    subnetId,
-    configDoc,
-    typeof desired?.["ip-address"] === "string"
-      ? desired["ip-address"]
+  const leaseIp =
+    typeof fields?.["ip-address"] === "string"
+      ? fields["ip-address"]
       : typeof identify?.["ip-address"] === "string"
         ? identify["ip-address"]
-        : undefined,
-  );
+        : undefined;
+  const snapshot = await takeStateSnapshot(client, service, subnetId, configDoc, leaseIp);
 
+  // Write path: host_cmds only with a hosts database, and never for entries that live in the
+  // configuration file (Kea cannot update or delete those through host_cmds).
+  const hostCmdsWritable =
+    (await hostCmdsAvailable(client, service)) &&
+    hasHostsDatabase(daemonConfig(configDoc, service));
+  let path: "host_cmds" | "config" = hostCmdsWritable ? "host_cmds" : "config";
   let target: Record<string, unknown> | undefined;
   if (action !== "add") {
-    const matches = snapshot.reservations.filter((entry) =>
-      matchesReservation(entry, identify as Record<string, unknown>),
+    const identifyRecord = identify as Record<string, unknown>;
+    const configMatches = asRecordArray(subnet.raw.reservations).filter((entry) =>
+      matchesReservation(entry, identifyRecord),
     );
+    let matches: Record<string, unknown>[];
+    if (configMatches.length > 0 || !hostCmdsWritable) {
+      path = "config";
+      matches = configMatches;
+    } else {
+      path = "host_cmds";
+      matches = snapshot.reservations.filter((entry) => matchesReservation(entry, identifyRecord));
+    }
     if (matches.length === 0) {
       throw new Error(`reservation not found in subnet ${subnetId} for ${JSON.stringify(identify)}`);
     }
@@ -434,24 +428,25 @@ async function handleReservationWrite(
 
   let record: Record<string, unknown> | undefined;
   if (action === "add") {
-    record = desired;
+    record = { ...(fields as Record<string, unknown>) };
   } else if (action === "update") {
     if (params.desiredFields === undefined || Object.keys(params.desiredFields).length === 0) {
       throw new Error("update needs at least one field to change (ip, mac, hostname, duid or clientId)");
     }
-    const changed = buildRecord(subnetId, params.desiredFields);
-    record = { ...cloneJson(target), ...changed };
-    if (Object.keys(changed).length <= 1) {
-      throw new Error("update does not change any reservation field");
-    }
+    record = { ...cloneJson(target as Record<string, unknown>), ...buildFields(params.desiredFields) };
+  }
+  if (record !== undefined) {
+    // host_cmds needs "subnet-id" in the reservation; Kea rejects it inside the configuration.
+    if (path === "host_cmds") record["subnet-id"] = subnetId;
+    else delete record["subnet-id"];
   }
 
-  const canonicalIdentify = identify !== undefined ? identify : undefined;
   const tokenArgs = {
     action,
     subnetId,
+    path,
     ...(record !== undefined ? { record } : {}),
-    ...(canonicalIdentify !== undefined ? { identify: canonicalIdentify } : {}),
+    ...(identify !== undefined ? { identify } : {}),
   };
   const argsHash = hashValue(tokenArgs);
 
@@ -467,35 +462,27 @@ async function handleReservationWrite(
     );
   }
 
-  const path: "host_cmds" | "config" = snapshot.source;
-  const commands: Array<Record<string, unknown>> =
+  const hostCmdName =
+    action === "add" ? "reservation-add" : action === "update" ? "reservation-update" : "reservation-del";
+  const hostCmdArgs: Record<string, unknown> =
     action === "delete"
-      ? [
-          {
-            command: "reservation-del",
-            arguments: buildDeleteArgs(subnetId, canonicalIdentify as Record<string, unknown>),
-          },
-        ]
+      ? buildDeleteArgs(subnetId, target as Record<string, unknown>)
+      : { reservation: record };
+  const plannedPath = reservationLocation(service, subnetId);
+  const commands: Array<Record<string, unknown>> =
+    path === "host_cmds"
+      ? [{ command: hostCmdName, arguments: hostCmdArgs }]
       : [
           {
-            command: action === "add" ? "reservation-add" : "reservation-update",
-            arguments: { reservation: record },
+            command: "config-test",
+            arguments: `<configuration with ${action} reservation at ${plannedPath}>`,
           },
+          {
+            command: "config-set",
+            arguments: `<configuration with ${action} reservation at ${plannedPath}>`,
+          },
+          { command: "config-write", arguments: {} },
         ];
-  const plannedPath = `${daemonKeyName(service)}.${service === "dhcp4" ? "subnet4" : "subnet6"}[id=${subnetId}].reservations`;
-  if (path === "config") {
-    commands.splice(0, commands.length,
-      {
-        command: "config-test",
-        arguments: `<configuration with ${action} reservation at ${plannedPath}>`,
-      },
-      {
-        command: "config-set",
-        arguments: `<configuration with ${action} reservation at ${plannedPath}>`,
-      },
-      { command: "config-write", arguments: {} },
-    );
-  }
 
   if (params.dryRun) {
     const expiresAt = Date.now() + TOKEN_TTL_MS;
@@ -518,7 +505,7 @@ async function handleReservationWrite(
       path,
       planned: {
         ...(record !== undefined ? { reservation: record } : {}),
-        ...(action === "delete" ? { identify: canonicalIdentify } : {}),
+        ...(action === "delete" ? { identify } : {}),
         ...(action === "update" ? { existing: normalizeReservation(target as Record<string, unknown>) } : {}),
       },
       conflicts,
@@ -545,17 +532,8 @@ async function handleReservationWrite(
     throw new Error("confirmToken does not match this request; run the dry run again");
   }
 
-  const freshSnapshot = await takeStateSnapshot(
-    client,
-    service,
-    subnetId,
-    configDoc,
-    typeof desired?.["ip-address"] === "string"
-      ? desired["ip-address"]
-      : typeof identify?.["ip-address"] === "string"
-        ? identify["ip-address"]
-        : undefined,
-  );
+  const freshConfig = await fetchConfigArguments(client, service);
+  const freshSnapshot = await takeStateSnapshot(client, service, subnetId, freshConfig, leaseIp);
   if (freshSnapshot.hash !== tokenRecord.stateHash) {
     throw new Error("state changed since the dry run (reservations or lease changed); run the dry run again");
   }
@@ -574,51 +552,55 @@ async function handleReservationWrite(
     throw new Error(`cannot apply reservation: conflicts: ${conflicts.join("; ")}`);
   }
 
-  let usedPath = path;
   let result: Record<string, unknown> = {};
+  let backupId: string | undefined;
 
   if (path === "host_cmds") {
-    const commandName =
-      action === "add" ? "reservation-add" : action === "update" ? "reservation-update" : "reservation-del";
-    const commandArgs =
-      action === "delete"
-        ? buildDeleteArgs(subnetId, canonicalIdentify as Record<string, unknown>)
-        : { reservation: record };
-    try {
-      const response = await client.command(service, commandName, commandArgs);
-      result = { command: commandName, result: response.result, ...(response.text !== undefined ? { text: response.text } : {}) };
-    } catch (error) {
-      if (!isUnsupportedHookError(error)) throw error;
-      usedPath = "config";
+    // Kea answers result 1 (error) as an exception; result 3 (not found) is returned and counts as failure.
+    const response = await client.command(service, hostCmdName, hostCmdArgs);
+    if (response.result !== 0) {
+      throw new Error(
+        `${hostCmdName} returned result ${response.result}${response.text !== undefined ? ` (${response.text})` : ""}`,
+      );
     }
-  }
-
-  let backupId: string | undefined;
-  let configOutcome: ReturnType<typeof summarizeOutcome> | undefined;
-  if (usedPath === "config") {
-    const current = await fetchConfigArguments(client, service);
-    const mutated = mutateConfigReservations(
-      current,
-      service,
-      subnetId,
-      action,
-      target,
-      record,
-    );
-    const backup = saveBackup(ctx.config, serverName, service, current);
-    backupId = backup.id;
-    const outcome = await applyConfigWithRollback(client, service, mutated.doc, {
-      before: current,
-      persist: true,
-    });
-    configOutcome = summarizeOutcome(outcome);
+    result = {
+      command: hostCmdName,
+      result: response.result,
+      ...(response.text !== undefined ? { text: response.text } : {}),
+    };
     ctx.audit.log({
       tool: toolName,
       server: serverName,
       service,
       args: tokenArgs,
       before: target ?? null,
-      after: record ?? canonicalIdentify ?? null,
+      after: record ?? identify ?? null,
+      result: { path: "host_cmds", ...result },
+      applied: true,
+    });
+  } else {
+    const mutated = mutateConfigReservations(
+      freshConfig,
+      service,
+      subnetId,
+      action,
+      target,
+      record,
+    );
+    const backup = saveBackup(ctx.config, serverName, service, freshConfig);
+    backupId = backup.id;
+    const outcome = await applyConfigWithRollback(client, service, mutated.doc, {
+      before: freshConfig,
+      persist: true,
+    });
+    const configOutcome = summarizeOutcome(outcome);
+    ctx.audit.log({
+      tool: toolName,
+      server: serverName,
+      service,
+      args: tokenArgs,
+      before: target ?? null,
+      after: record ?? identify ?? null,
       result: { path: "config", backupId, outcome: configOutcome },
       applied: outcome.applied,
     });
@@ -626,17 +608,6 @@ async function handleReservationWrite(
       throw new Error(outcome.error ?? "configuration change failed");
     }
     result = { command: "config-set", result: 0, backupId, verify: configOutcome };
-  } else {
-    ctx.audit.log({
-      tool: toolName,
-      server: serverName,
-      service,
-      args: tokenArgs,
-      before: target ?? null,
-      after: record ?? canonicalIdentify ?? null,
-      result: { path: "host_cmds", ...result },
-      applied: true,
-    });
   }
 
   return compactJson({
@@ -647,9 +618,9 @@ async function handleReservationWrite(
     tool: toolName,
     action,
     subnetId,
-    path: usedPath,
+    path,
     ...(target !== undefined ? { before: normalizeReservation(target) } : { before: null }),
-    ...(record !== undefined ? { after: normalizeReservation(record) } : { after: canonicalIdentify ?? null }),
+    ...(record !== undefined ? { after: normalizeReservation(record) } : { after: identify ?? null }),
     result,
     ...(backupId !== undefined ? { backupId } : {}),
   });
@@ -787,7 +758,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     name: "kea_reservation_add",
     title: "Add a host reservation",
     description:
-      "Plan or apply a new host reservation. Dry run by default: checks conflicts, shows the Kea command and returns a confirmToken. Set dryRun:false and pass the confirmToken to apply. Uses reservation-add with host_cmds, otherwise config-test -> config-set -> config-write.",
+      "Plan or apply a new host reservation. Dry run by default: checks conflicts, shows the Kea command and returns a confirmToken. Set dryRun:false and pass the confirmToken to apply. Uses reservation-add when host_cmds is loaded and a hosts database is configured, otherwise config-test -> config-set -> config-write on the configuration file reservations.",
     write: true,
     inputSchema: {
       server: serverSchema,
@@ -826,7 +797,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     name: "kea_reservation_update",
     title: "Update a host reservation",
     description:
-      "Plan or apply an update to an existing host reservation. Identify it with ip, mac, hostname or duid and pass changes. Dry run by default; set dryRun:false with confirmToken to apply.",
+      "Plan or apply an update to an existing host reservation. Identify it with ip, mac, hostname or duid and pass changes. Reservations defined in the configuration file are changed through config-set; others through host_cmds when a hosts database is configured. Dry run by default; set dryRun:false with confirmToken to apply.",
     write: true,
     inputSchema: {
       server: serverSchema,
@@ -871,7 +842,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     name: "kea_reservation_delete",
     title: "Delete a host reservation",
     description:
-      "Plan or apply the deletion of a host reservation. Identify it with ip, mac, hostname or duid. Dry run by default; set dryRun:false with confirmToken to apply.",
+      "Plan or apply the deletion of a host reservation. Identify it with ip, mac, hostname or duid. Reservations defined in the configuration file are removed through config-set; others through host_cmds when a hosts database is configured. Dry run by default; set dryRun:false with confirmToken to apply.",
     write: true,
     inputSchema: {
       server: serverSchema,

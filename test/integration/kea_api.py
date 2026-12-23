@@ -193,7 +193,12 @@ def capture(kind, url, user, password, outdir):
     cfg_result, cfg_text = result_text(parsed_cfg)
     if cfg_result != 0:
         raise RuntimeError(f"config-get failed: result={cfg_result} text={cfg_text}")
-    config_obj = unwrap(parsed_cfg).get("arguments") or {}
+    # config-test rejects the "hash" key that config-get adds
+    config_obj = {
+        key: value
+        for key, value in (unwrap(parsed_cfg).get("arguments") or {}).items()
+        if key != "hash"
+    }
 
     leases = lease_list(kind, url, user, password)
     if not leases:

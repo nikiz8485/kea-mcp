@@ -151,9 +151,9 @@ Every tool accepts optional `server` and `service` (`dhcp4` default, or
 | `kea_subnets` | List subnets and pools from `config-get` with utilization (total, assigned, declined, free, percent) from `stat-lease4-get` / `stat-lease6-get` or `statistic-get-all`. |
 | `kea_find_free_ip` | Return the next free IPv4 addresses in a subnet (pool addresses minus leases minus reservations). |
 | `kea_diagnose_client` | Heuristic check why a MAC may not get a lease: reservation, reservation conflicts, pool exhaustion, declined addresses, client-class, subnet selection. |
-| `kea_reservations_list` | List host reservations of one subnet, paged with `reservation-get-page` or read from `config-get` without `host_cmds`. |
+| `kea_reservations_list` | List host reservations of one subnet: all pages of `reservation-get-page` when `host_cmds` is loaded (plus config-file reservations the listing lacks), otherwise from `config-get`. |
 | `kea_reservation_get` | Look up a reservation by ip, mac, hostname or duid, optionally in one subnet. |
-| `kea_config_plan` | Plan a change with JSON Patch (RFC 6902) or high-level ops (`add_subnet`, `edit_pool`, `set_option`, `set_lifetime`); runs `config-test`, shows a diff and risks, returns a `planId` bound to the current config hash. |
+| `kea_config_plan` | Plan a change with JSON Patch (RFC 6902) or high-level ops (`add_subnet`, `edit_pool`, `set_option`, `set_lifetime`); runs `config-test`, shows a diff and risks, returns a `planId` bound to the current config hash. Subnets inside `shared-networks` are included. |
 | `kea_config_backups` | List configuration backups saved before apply/rollback. |
 
 ### Write tools (only when `allowWrites` is true)
@@ -177,10 +177,16 @@ Every tool accepts optional `server` and `service` (`dhcp4` default, or
   the state changed or the arguments differ. Conflicts (IP outside subnet, IP
   leased to another client, duplicate IP/MAC/hostname/duid reservation) block
   the apply.
-- **Reservation apply path:** with `host_cmds` loaded it uses
-  `reservation-add/update/del`; without it, it validates the modified
-  configuration with `config-test`, applies it with `config-set` and persists
-  with `config-write`.
+- **Reservation apply path:** `reservation-add/update/del` are used only when
+  `host_cmds` is loaded and the configuration has a hosts database
+  (`hosts-database` or a non-empty `hosts-databases`), and, for update and
+  delete, the reservation is not defined in the configuration file. Otherwise
+  the modified configuration is validated with `config-test`, applied with
+  `config-set` and persisted with `config-write`. Without a hosts database Kea
+  rejects `reservation-add` and `reservation-del`. Reservations written to the
+  configuration never contain `subnet-id`. A non-zero result of a `host_cmds`
+  command is reported as an error. Conflict checks see database and
+  configuration-file reservations.
 - **Plan binding:** `kea_config_plan` runs the Kea `config-test`. Invalid
   configurations are rejected. The `planId` is bound to the SHA-256 hash of the
   current configuration; `kea_config_apply` refuses when the configuration
@@ -190,10 +196,23 @@ Every tool accepts optional `server` and `service` (`dhcp4` default, or
 - **Backups:** before every `config-set`, the current configuration is saved to
   `<backupDir>/<server>/<time>.json`. Apply and rollback also save a safety
   backup of the running configuration.
-- **Verification + auto-rollback:** after `config-set`, the server checks
-  `status-get` and compares the `config-get` hash with the expected hash. On
-  failure it automatically restores the previous configuration and reports the
-  result. Persisting with `config-write` is on by default (`persist: true`).
+- **Verification + auto-rollback:** `config-set` returns a hash of the
+  configuration Kea now runs (Kea 2.4 and newer). After `config-set`, the server
+  checks `status-get` and compares that hash with the one from the following
+  `config-get` (`verify.method: "kea-hash"`). Kea fills in defaults, so the
+  running configuration is not compared with the proposed document. For Kea
+  versions that report no hash, the check is `status-get`, a readable
+  `config-get` and a running configuration that differs from the previous one
+  (`verify.method: "changed"`). On failure it automatically restores the
+  previous configuration, verifies the restore the same way and reports the
+  result (`rolledBack` is true only when the restore succeeded). Persisting with
+  `config-write` is on by default (`persist: true`).
+- **Lifetimes:** Kea copies the inherited `valid-lifetime` into every subnet.
+  `set_lifetime` without `subnetId` also updates subnets whose value equals the
+  old global value, and `kea_config_plan` lists subnets that keep their own
+  value in `risks`. With `subnetId` only that subnet changes; equal
+  `min-valid-lifetime` and `max-valid-lifetime` follow the new value, otherwise
+  only a violated bound is widened.
 - **Audit log:** when configured, every tool call appends a JSONL entry with
   timestamp, tool, server, service, redacted arguments, OK/error, and applied
   writes additionally record `before`, `after` and `result`.
@@ -295,7 +314,8 @@ Unit tests run offline with `node --test` (< 30 s) against a stateful mock Kea
 server: direct and Control Agent mode, result codes, auth, timeout, UNIX socket,
 redaction, config validation, audit log, lease tools, subnet utilization and
 fallbacks, free IP calculation, client diagnosis, reservation conflicts, dry
-run/confirm tokens, expiry and state changes, host_cmds and config paths, JSON
+run/confirm tokens, expiry and state changes, host_cmds and config paths, shared
+networks, hash verification, JSON
 Patch edge cases, config plan/config-test rejection, stale plans, apply with
 auto-rollback, backups and rollback. An MCP client test lists tools and calls
 tools over an in-memory transport.
@@ -323,10 +343,17 @@ end-to-end script) and run in GitHub Actions.
   (MySQL, PostgreSQL, Cassandra, memfile with LFC) were not tested.
 - No live TLS test: CA and insecure options are implemented and unit-tested
   only indirectly through config validation.
-- `kea_config_apply` verifies the running configuration by comparing the
-  `config-get` hash with the applied document. If a Kea version normalizes or
-  adds fields on `config-set`, the verification can report a mismatch and
-  trigger the automatic rollback.
+- `kea_config_apply` verifies with the hash that Kea returns from `config-set`.
+  Kea versions older than 2.4 report no hash; there the check only confirms that
+  `status-get` works, `config-get` is readable and the running configuration
+  changed, which is weaker than a hash comparison.
+- Configuration changes (including the config path for reservations) send the
+  whole `config-get` document back through `config-set` and `config-write`, so
+  the file on disk afterwards contains the expanded configuration including
+  Kea's defaults.
+- The host-database path (`reservation-add/update/del` against a hosts
+  database) has only been tested against the mock; the integration servers have
+  no hosts database, so reservation writes there use the configuration path.
 - `config-write` writes the configuration on the Kea host. Without
   `configFile`, Kea uses its startup configuration file; that file must be
   writable by the Kea process. Pass `configFile` to choose another path.

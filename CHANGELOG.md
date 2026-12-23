@@ -23,15 +23,22 @@ Initial release.
   `kea_reservation_delete`. Writes are gated by `allowWrites` /
   `KEA_ALLOW_WRITES=1`, default to a dry run with conflict checks and an HMAC
   confirm token bound to normalized arguments and current state (10 minute
-  expiry), use `host_cmds` when loaded, and otherwise fall back to the
-  configuration flow (`config-test` -> `config-set` -> `config-write`).
+  expiry). They use `reservation-add/update/del` only when `host_cmds` is
+  loaded, a hosts database is configured and, for update/delete, the entry is
+  not in the configuration file; otherwise they use the configuration flow
+  (`config-test` -> `config-set` -> `config-write`) without writing `subnet-id`
+  into the configuration. Reservations are read with all pages of
+  `reservation-get-page`.
 - Safe configuration changes: `kea_config_plan` (RFC 6902 JSON Patch and
   high-level ops `add_subnet`, `edit_pool`, `set_option`, `set_lifetime`,
   readable diff, `config-test` rejection of invalid changes, risk notes,
   `planId` bound to the current configuration hash), `kea_config_apply`
-  (stale plan refusal, backup, `config-set`, `status-get` + `config-get` hash
-  verification, automatic rollback on failed verification, optional
+  (stale plan refusal, backup, `config-set`, `status-get` + comparison of the
+  `config-set` hash with the `config-get` hash (fallback for Kea without
+  hashes), automatic rollback on failed verification, optional
   `config-write`), `kea_config_backups`, `kea_config_rollback` (by backup id).
+  Subnets inside `shared-networks` are supported; `set_lifetime` keeps
+  `min-valid-lifetime`/`max-valid-lifetime` consistent.
 - JSON config file (`KEA_MCP_CONFIG`) and short-form environment variables,
   including `backupDir` / `KEA_BACKUP_DIR`.
 - Append-only JSONL audit log with redacted arguments; applied writes also

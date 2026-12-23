@@ -204,7 +204,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     name: "kea_config_apply",
     title: "Apply a planned Kea configuration change",
     description:
-      "Apply a plan from kea_config_plan. Refuses when the current configuration changed since planning. Backs up the current configuration, runs config-set, verifies status-get and config-get hash, optionally persists with config-write (default true), and automatically restores the backup when verification fails.",
+      "Apply a plan from kea_config_plan. Refuses when the current configuration changed since planning. Backs up the current configuration, runs config-set, verifies status-get and the config-get hash against the hash returned by config-set, optionally persists with config-write (default true), and automatically restores the backup when verification fails.",
     write: true,
     inputSchema: {
       server: serverSchema,
@@ -257,7 +257,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       });
       ctx.state.plans.delete(args.planId);
 
-      const afterHash = hashJson(plan.proposed);
+      const afterHash = outcome.afterHash;
       const summary = {
         applied: outcome.applied,
         configTest: {
@@ -270,6 +270,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
               verify: {
                 statusOk: outcome.verify.statusOk,
                 hashMatches: outcome.verify.hashMatches,
+                method: outcome.verify.method,
                 ...(outcome.verify.error !== undefined ? { error: outcome.verify.error } : {}),
               },
             }
@@ -284,7 +285,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         service,
         args: { planId: args.planId, persist },
         before: { hash: currentHash, backupId: backup.id },
-        after: { hash: afterHash },
+        after: afterHash !== undefined ? { hash: afterHash } : null,
         result: summary,
         applied: outcome.applied,
       });
@@ -374,7 +375,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         persist,
         ...(args.configFile !== undefined ? { configFile: args.configFile } : {}),
       });
-      const restoredHash = hashJson(backup.config);
+      const restoredHash = outcome.afterHash;
       const summary = {
         applied: outcome.applied,
         configTest: {
@@ -387,6 +388,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
               verify: {
                 statusOk: outcome.verify.statusOk,
                 hashMatches: outcome.verify.hashMatches,
+                method: outcome.verify.method,
                 ...(outcome.verify.error !== undefined ? { error: outcome.verify.error } : {}),
               },
             }
@@ -401,7 +403,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         service,
         args: { backupId: args.backupId, persist },
         before: { hash: currentHash, backupId: safetyBackup.id },
-        after: { hash: restoredHash, backupId: backup.id },
+        after: { ...(restoredHash !== undefined ? { hash: restoredHash } : {}), backupId: backup.id },
         result: summary,
         applied: outcome.applied,
       });

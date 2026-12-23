@@ -28,8 +28,8 @@ files as sensitive.
   rejected if the arguments or state changed, or if conflicts exist.
 - Configuration changes require `kea_config_plan` (`config-test` must pass) and
   are rejected if the configuration changed since planning. Apply verifies
-  `status-get` and the `config-get` hash, and automatically restores the backup
-  on failed verification.
+  `status-get` and the `config-get` hash against the hash from `config-set`, and
+  automatically restores the backup on failed verification.
 - Every `config-set` is preceded by a backup.
 - Configuration backups and the audit log are created with mode `0600` where
   the file is created by this process. Backups contain the full configuration

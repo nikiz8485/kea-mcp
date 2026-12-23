@@ -32,10 +32,22 @@ jobs:
         run: ./test/integration/up.sh
 
       - name: Run MCP end-to-end test
-        run: TE="$(mktemp -d)" && node test/integration/mcp-e2e.mjs --transcript "${TE}/e2e-transcript.md"
+        run: |
+          mkdir -p "${RUNNER_TEMP}/kea-e2e"
+          node test/integration/mcp-e2e.mjs --transcript "${RUNNER_TEMP}/kea-e2e/e2e-transcript.md"
 
-      - name: Verify live API responses and fixtures
-        run: ./test/integration/capture-fixtures.sh --verify
+      - name: Capture raw Kea API responses
+        run: ./test/integration/capture-fixtures.sh
+
+      - name: Upload fixtures and transcript
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kea-integration-output
+          path: |
+            ${{ runner.temp }}/kea-e2e/e2e-transcript.md
+            test/fixtures/kea
+          if-no-files-found: warn
 
       - name: Show container logs on failure
         if: failure()

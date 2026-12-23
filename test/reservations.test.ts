@@ -193,8 +193,11 @@ test("reservation add and delete apply through the config path with token and au
   }
 });
 
-test("reservation tools use host_cmds when loaded for add, update and delete", async () => {
-  const mock = new MockKea(MockKea.baseConfig(), { hooks: { host_cmds: true } });
+test("reservation tools use host_cmds when loaded and a hosts database is configured", async () => {
+  const mock = new MockKea(MockKea.baseConfig(), {
+    hooks: { host_cmds: true },
+    hostsDatabase: true,
+  });
   const url = await mock.start();
   const dir = mkdtempSync(join(tmpdir(), "kea-mcp-res-"));
   const harness = await createHarness(makeConfig(url, dir));

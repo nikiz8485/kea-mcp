@@ -335,7 +335,12 @@ test("persist false skips config-write and high-level ops build subnets/options"
     const subnets = (mock.configDoc as any).Dhcp4.subnet4;
     assert.equal(subnets.length, 2);
     assert.equal(subnets[1].id, 2);
-    assert.deepEqual(subnets[1].pools, [{ pool: "198.51.100.100 - 198.51.100.105" }]);
+    // Kea normalises "a - b" to "a-b"
+    assert.deepEqual(
+      subnets[1].pools.map((entry: any) => entry.pool),
+      ["198.51.100.100-198.51.100.105"],
+    );
+    assert.equal(subnets[1]["dhcp-socket-type"], undefined);
     assert.ok(
       subnets[1]["option-data"].some(
         (entry: any) => entry.name === "routers" && entry.data === "198.51.100.1",

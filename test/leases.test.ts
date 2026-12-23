@@ -134,7 +134,7 @@ test("kea_subnets reports utilization from stat-lease4-get", async () => {
     assert.equal(subnet.id, 1);
     assert.equal(subnet.subnet, "192.0.2.0/24");
     assert.equal(subnet.reservations, 1);
-    assert.deepEqual(subnet.pools, ["192.0.2.100 - 192.0.2.120"]);
+    assert.deepEqual(subnet.pools, ["192.0.2.100-192.0.2.120"]);
     assert.deepEqual(subnet.utilization, {
       total: 21,
       assigned: 2,

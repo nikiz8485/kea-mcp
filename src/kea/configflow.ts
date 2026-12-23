@@ -10,7 +10,7 @@ import {
 import { join, resolve } from "node:path";
 import type { AppConfig } from "../config.js";
 import { KeaCommandError, type KeaClient, type KeaResult } from "./client.js";
-import { fetchConfigArguments, type ToolService } from "./data.js";
+import { fetchConfigWithHash, stripHash, type ToolService } from "./data.js";
 import { cloneJson, hashJson } from "./json.js";
 
 export interface ConfigTestResult {
@@ -113,11 +113,11 @@ export function readBackup(config: AppConfig, serverName: string, backupId: stri
     typeof parsed.config === "object" &&
     !Array.isArray(parsed.config)
   ) {
-    configDoc = parsed.config as Record<string, unknown>;
+    configDoc = stripHash(parsed.config as Record<string, unknown>);
     service = parsed.service === "dhcp6" ? "dhcp6" : parsed.service === "dhcp4" ? "dhcp4" : undefined;
     createdAt = typeof parsed.createdAt === "string" ? parsed.createdAt : undefined;
   } else {
-    configDoc = parsed;
+    configDoc = stripHash(parsed);
   }
   const stat = statSync(path);
   return {
@@ -153,18 +153,28 @@ export function listBackups(config: AppConfig, serverName: string): BackupInfo[]
   return entries;
 }
 
+export interface VerifyResult {
+  statusOk: boolean;
+  hashMatches: boolean;
+  /**
+   * "kea-hash": the hash from config-set equals the hash from the following config-get.
+   * "changed": Kea reported no hash; the check is status-get, a readable config-get and
+   * a running configuration that differs from the one before the change.
+   */
+  method: "kea-hash" | "changed";
+  expectedHash?: string;
+  actualHash?: string;
+  error?: string;
+}
+
 export interface ApplyOutcome {
   applied: boolean;
   configTest: ConfigTestResult;
   beforeHash: string;
   after?: Record<string, unknown>;
-  verify?: {
-    statusOk: boolean;
-    hashMatches: boolean;
-    expectedHash: string;
-    actualHash?: string;
-    error?: string;
-  };
+  /** hashJson of the configuration that config-get returned after the change. */
+  afterHash?: string;
+  verify?: VerifyResult;
   persist?: { requested: boolean; ok: boolean; result?: number; error?: string };
   rolledBack?: boolean;
   rollbackOk?: boolean;
@@ -179,11 +189,18 @@ export interface ApplyOptions {
   skipConfigTest?: boolean;
 }
 
+interface VerifyExpectation {
+  /** Hash returned by config-set, when Kea reported one. */
+  setHash?: string;
+  /** hashJson values the running configuration must not have (fallback method only). */
+  mustDiffer?: string[];
+}
+
 async function verifyRunningConfig(
   client: KeaClient,
   service: ToolService,
-  expectedHash: string,
-): Promise<ApplyOutcome["verify"] & object> {
+  expectation: VerifyExpectation,
+): Promise<{ verify: VerifyResult; running?: Record<string, unknown> }> {
   let statusOk = false;
   let error: string | undefined;
   try {
@@ -193,33 +210,43 @@ async function verifyRunningConfig(
   } catch (caught) {
     error = `status-get failed: ${caught instanceof Error ? caught.message : String(caught)}`;
   }
+  let running: Record<string, unknown> | undefined;
   let actualHash: string | undefined;
   try {
-    const after = await fetchConfigArguments(client, service);
-    actualHash = hashJson(after);
+    const fetched = await fetchConfigWithHash(client, service);
+    running = fetched.config;
+    actualHash = fetched.hash;
   } catch (caught) {
     const readError = `config-get failed: ${caught instanceof Error ? caught.message : String(caught)}`;
     error = error === undefined ? readError : `${error}; ${readError}`;
   }
-  const hashMatches = actualHash !== undefined && actualHash === expectedHash;
-  if (actualHash !== undefined && !hashMatches && error === undefined) {
-    error = "config-get returned a different configuration hash than expected";
+
+  const result: VerifyResult = { statusOk, hashMatches: false, method: "changed" };
+  if (expectation.setHash !== undefined && actualHash !== undefined) {
+    result.method = "kea-hash";
+    result.expectedHash = expectation.setHash;
+    result.actualHash = actualHash;
+    result.hashMatches = actualHash === expectation.setHash;
+    if (!result.hashMatches && error === undefined) {
+      error = "config-get returned a different configuration hash than config-set";
+    }
+  } else if (running !== undefined) {
+    const runningHash = hashJson(running);
+    const unchanged = (expectation.mustDiffer ?? []).includes(runningHash);
+    result.hashMatches = !unchanged;
+    if (unchanged && error === undefined) {
+      error = "the running configuration did not change after config-set";
+    }
   }
-  return {
-    statusOk,
-    hashMatches,
-    expectedHash,
-    ...(actualHash !== undefined ? { actualHash } : {}),
-    ...(error !== undefined ? { error } : {}),
-  };
+  if (error !== undefined) result.error = error;
+  return { verify: result, ...(running !== undefined ? { running } : {}) };
 }
 
-async function configSet(
-  client: KeaClient,
-  service: ToolService,
-  configDoc: Record<string, unknown>,
-): Promise<KeaResult> {
-  return client.command(service, "config-set", configDoc);
+function readSetHash(response: KeaResult): string | undefined {
+  const args = response.arguments;
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return undefined;
+  const hash = (args as Record<string, unknown>).hash;
+  return typeof hash === "string" && hash.length > 0 ? hash : undefined;
 }
 
 /** Applies a configuration with config-test, verify and automatic rollback on failed verification. */
@@ -229,10 +256,9 @@ export async function applyConfigWithRollback(
   newConfig: Record<string, unknown>,
   options: ApplyOptions,
 ): Promise<ApplyOutcome> {
-  const before = options.before;
+  const before = stripHash(options.before);
   const beforeHash = hashJson(before);
-  const proposed = cloneJson(newConfig);
-  const expectedHash = hashJson(proposed);
+  const proposed = stripHash(cloneJson(newConfig));
 
   const configTest = options.skipConfigTest === true
     ? { ok: true, result: 0, text: "skipped" }
@@ -246,8 +272,9 @@ export async function applyConfigWithRollback(
     };
   }
 
+  let setHash: string | undefined;
   try {
-    const setResponse = await configSet(client, service, proposed);
+    const setResponse = await client.command(service, "config-set", proposed);
     if (setResponse.result !== 0) {
       return {
         applied: false,
@@ -256,6 +283,7 @@ export async function applyConfigWithRollback(
         error: `config-set returned result ${setResponse.result}${setResponse.text ? ` (${setResponse.text})` : ""}`,
       };
     }
+    setHash = readSetHash(setResponse);
   } catch (error) {
     return {
       applied: false,
@@ -265,29 +293,48 @@ export async function applyConfigWithRollback(
     };
   }
 
-  const verify = await verifyRunningConfig(client, service, expectedHash);
+  const { verify, running } = await verifyRunningConfig(client, service, {
+    ...(setHash !== undefined ? { setHash } : {}),
+    // Without a Kea hash the best signal is that the running configuration moved away from
+    // the previous one. Kea adds defaults, so equality with the proposed document is not expected.
+    mustDiffer: hashJson(proposed) !== beforeHash ? [beforeHash] : [],
+  });
   if (!verify.statusOk || !verify.hashMatches) {
-    let rolledBack = false;
     let rollbackOk = false;
     let rollbackError: string | undefined;
     try {
-      await configSet(client, service, before);
-      const rollbackVerify = await verifyRunningConfig(client, service, beforeHash);
-      rollbackOk = rollbackVerify.statusOk && rollbackVerify.hashMatches;
-      rolledBack = rollbackOk;
-      if (!rollbackOk) {
-        rollbackError = rollbackVerify.error ?? "rollback verification failed";
+      const restore = await client.command(service, "config-set", before);
+      if (restore.result !== 0) {
+        rollbackError = `config-set returned result ${restore.result}${restore.text ? ` (${restore.text})` : ""}`;
+      } else {
+        const failedHash = running !== undefined ? hashJson(running) : undefined;
+        const restoreCheck = await verifyRunningConfig(client, service, {
+          ...(readSetHash(restore) !== undefined ? { setHash: readSetHash(restore) as string } : {}),
+        });
+        const restoredHash =
+          restoreCheck.running !== undefined ? hashJson(restoreCheck.running) : undefined;
+        // Fallback method: the configuration must be readable again and either equal the
+        // previous one or differ from the configuration that failed verification.
+        const fallbackOk =
+          restoreCheck.verify.method === "changed" &&
+          restoredHash !== undefined &&
+          (restoredHash === beforeHash || failedHash === undefined || restoredHash !== failedHash);
+        rollbackOk =
+          restoreCheck.verify.statusOk &&
+          (restoreCheck.verify.method === "kea-hash" ? restoreCheck.verify.hashMatches : fallbackOk);
+        if (!rollbackOk) {
+          rollbackError = restoreCheck.verify.error ?? "rollback verification failed";
+        }
       }
     } catch (error) {
       rollbackError = error instanceof Error ? error.message : String(error);
-      void rolledBack;
     }
     return {
       applied: false,
       configTest,
       beforeHash,
       verify,
-      rolledBack: true,
+      rolledBack: rollbackOk,
       rollbackOk,
       ...(rollbackError !== undefined ? { rollbackError } : {}),
       error: `verification after config-set failed (${verify.error ?? "hash mismatch"}); ${
@@ -296,12 +343,8 @@ export async function applyConfigWithRollback(
     };
   }
 
-  let after: Record<string, unknown> | undefined;
-  try {
-    after = await fetchConfigArguments(client, service);
-  } catch {
-    after = proposed;
-  }
+  const after = running ?? proposed;
+  const afterHash = hashJson(after);
 
   let persist: ApplyOutcome["persist"];
   if (options.persist) {
@@ -331,7 +374,8 @@ export async function applyConfigWithRollback(
     applied: true,
     configTest,
     beforeHash,
-    ...(after !== undefined ? { after } : {}),
+    after,
+    afterHash,
     verify,
     persist,
   };

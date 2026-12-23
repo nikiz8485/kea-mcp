@@ -1,6 +1,6 @@
 import { cloneJson } from "./json.js";
 import { cidrsOverlap, parsePoolRange, poolAddressCount } from "./net.js";
-import { daemonConfig, type NormalizedLease, type ToolService } from "./data.js";
+import { allSubnets, daemonConfig, type NormalizedLease, type ToolService } from "./data.js";
 
 export const OPTION_NAMES = [
   "routers",
@@ -70,12 +70,29 @@ function findSubnetRaw(
   subnetId: number,
 ): Record<string, unknown> {
   const daemon = daemonConfig(doc, service);
-  const subnets = asObjectArray(daemon[subnetArrayKey(service)]);
+  const subnets = allSubnets(daemon, service);
   const match = subnets.find((entry) => Number(entry.id) === subnetId);
   if (match === undefined) {
     throw new Error(`subnet ${subnetId} not found in ${service} configuration`);
   }
   return match;
+}
+
+/**
+ * Sets valid-lifetime on a daemon or subnet object and keeps min-/max-valid-lifetime
+ * consistent: equal bounds both follow the new value, otherwise only a violated bound widens.
+ */
+function setLifetime(target: Record<string, unknown>, lifetime: number): void {
+  target["valid-lifetime"] = lifetime;
+  const min = target["min-valid-lifetime"];
+  const max = target["max-valid-lifetime"];
+  if (typeof min === "number" && typeof max === "number" && min === max) {
+    target["min-valid-lifetime"] = lifetime;
+    target["max-valid-lifetime"] = lifetime;
+    return;
+  }
+  if (typeof min === "number" && lifetime < min) target["min-valid-lifetime"] = lifetime;
+  if (typeof max === "number" && lifetime > max) target["max-valid-lifetime"] = lifetime;
 }
 
 /** Applies high-level configuration operations to a cloned configuration document. */
@@ -91,8 +108,8 @@ export function applyHighLevelOps(
   for (const [index, op] of ops.entries()) {
     switch (op.type) {
       case "add_subnet": {
-        const subnets = asObjectArray(daemon[key]).map((entry) => entry);
-        const existingIds = subnets.map((entry) => Number(entry.id));
+        const subnets = asObjectArray(daemon[key]);
+        const existingIds = allSubnets(daemon, service).map((entry) => Number(entry.id));
         let id = op.id;
         if (id === undefined) {
           id = existingIds.length === 0 ? 1 : Math.max(...existingIds.filter(Number.isFinite)) + 1;
@@ -107,7 +124,6 @@ export function applyHighLevelOps(
           subnet: op.subnet,
           pools: (op.pools ?? []).map((pool) => ({ pool })),
         };
-        if (service === "dhcp4") subnet["dhcp-socket-type"] = "udp";
         if (op.options !== undefined) {
           for (const [name, value] of Object.entries(op.options)) {
             if (value !== undefined) setOptionData(subnet, name, value);
@@ -138,10 +154,18 @@ export function applyHighLevelOps(
         if (!Number.isInteger(op.lifetime) || op.lifetime < 1) {
           throw new Error(`op ${index} (set_lifetime): lifetime must be a positive integer`);
         }
-        if (op.subnetId === undefined) {
-          daemon["valid-lifetime"] = op.lifetime;
+        if (op.subnetId !== undefined) {
+          setLifetime(findSubnetRaw(doc, service, op.subnetId), op.lifetime);
         } else {
-          findSubnetRaw(doc, service, op.subnetId)["valid-lifetime"] = op.lifetime;
+          const previous = daemon["valid-lifetime"];
+          setLifetime(daemon, op.lifetime);
+          // Kea expands the inherited value into every subnet, so subnets that still carry
+          // the old global value follow it; subnets with their own value stay.
+          if (typeof previous === "number") {
+            for (const subnet of allSubnets(daemon, service)) {
+              if (subnet["valid-lifetime"] === previous) setLifetime(subnet, op.lifetime);
+            }
+          }
         }
         break;
       }
@@ -162,8 +186,7 @@ function summarizeSubnets(
   service: ToolService,
 ): SubnetSummary[] {
   const daemon = daemonConfig(doc, service);
-  const key = subnetArrayKey(service);
-  return asObjectArray(daemon[key]).map((raw) => ({
+  return allSubnets(daemon, service).map((raw) => ({
     id: Number(raw.id),
     subnet: typeof raw.subnet === "string" ? raw.subnet : "",
     pools: asObjectArray(raw.pools)
@@ -255,6 +278,19 @@ export function analyzeRisks(
       if (samePrefix !== undefined && samePrefix.id !== newSubnet.id) {
         risks.push(
           `subnet ${newSubnet.subnet} points to a different id (${samePrefix.id} -> ${newSubnet.id})`,
+        );
+      }
+    }
+  }
+
+  const oldLifetime = daemonConfig(beforeDoc, service)["valid-lifetime"];
+  const newLifetime = daemonConfig(afterDoc, service)["valid-lifetime"];
+  if (typeof newLifetime === "number" && oldLifetime !== newLifetime) {
+    for (const subnet of after) {
+      const own = subnet.raw["valid-lifetime"];
+      if (typeof own === "number" && own !== newLifetime) {
+        risks.push(
+          `subnet ${subnet.id} keeps its own valid-lifetime ${own} (global valid-lifetime is ${newLifetime})`,
         );
       }
     }

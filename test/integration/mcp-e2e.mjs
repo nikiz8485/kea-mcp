@@ -20,6 +20,13 @@ const serverEntry = join(repoRoot, "dist", "index.js");
 
 const KEA3_URL = process.env.KEA3_URL ?? "http://127.0.0.1:8004";
 const KEA2_URL = process.env.KEA2_URL ?? "http://127.0.0.1:8000";
+// A server whose URL variable is set but empty is skipped.
+const RUN_KEA3 = KEA3_URL !== "";
+const RUN_KEA2 = KEA2_URL !== "";
+if (!RUN_KEA3 && !RUN_KEA2) {
+  console.error("both KEA3_URL and KEA2_URL are empty; nothing to test");
+  process.exit(2);
+}
 const KEA_USER = process.env.KEA_USER ?? "kea";
 const KEA_PASSWORD = process.env.KEA_PASSWORD ?? "kea-integration-pass";
 
@@ -47,14 +54,12 @@ writeFileSync(
   `${JSON.stringify(
     {
       servers: {
-        kea3: {
-          dhcp4: KEA3_URL,
-          auth: { user: KEA_USER, passwordEnv: "KEA_PASSWORD" },
-        },
-        kea2: {
-          controlAgent: KEA2_URL,
-          auth: { user: KEA_USER, passwordEnv: "KEA_PASSWORD" },
-        },
+        ...(RUN_KEA3
+          ? { kea3: { dhcp4: KEA3_URL, auth: { user: KEA_USER, passwordEnv: "KEA_PASSWORD" } } }
+          : {}),
+        ...(RUN_KEA2
+          ? { kea2: { controlAgent: KEA2_URL, auth: { user: KEA_USER, passwordEnv: "KEA_PASSWORD" } } }
+          : {}),
       },
       allowWrites: true,
       auditLog: auditPath,
@@ -133,6 +138,7 @@ async function checkServer(serverName, options) {
   assert.ok(leaseList.json.leases.length > 0, "no leases found");
   const lease = leaseList.json.leases[0];
   assert.equal(typeof lease.ip, "string");
+  assert.notEqual(lease.expiresAt, null, "lease expiresAt must be set");
   const leaseFind = await callTool("kea_lease_find", {
     server: serverName,
     service: "dhcp4",
@@ -175,6 +181,31 @@ async function checkServer(serverName, options) {
   });
   assert.ok(reservationGet.json.count >= 1, "reservation was not created");
 
+  const updatedHostname = `mcp-e2e-${serverName}-updated`;
+  const updateArgs = {
+    server: serverName,
+    service: "dhcp4",
+    subnetId: 1,
+    identify: { ip: reservationIp },
+    changes: { hostname: updatedHostname },
+  };
+  const updatePlan = await callTool("kea_reservation_update", updateArgs);
+  assert.deepEqual(updatePlan.json.conflicts, []);
+  const updateApplied = await callTool("kea_reservation_update", {
+    ...updateArgs,
+    dryRun: false,
+    confirmToken: updatePlan.json.confirmToken,
+  });
+  assert.equal(updateApplied.json.applied, true);
+  const reservationUpdated = await callTool("kea_reservation_get", {
+    server: serverName,
+    service: "dhcp4",
+    subnetId: 1,
+    ip: reservationIp,
+  });
+  assert.equal(reservationUpdated.json.count, 1);
+  assert.equal(reservationUpdated.json.reservations[0].hostname, updatedHostname);
+
   const deleteIdentify = { ip: reservationIp };
   const deletePlan = await callTool("kea_reservation_delete", {
     server: serverName,
@@ -211,6 +242,30 @@ async function checkServer(serverName, options) {
   );
   assert.match(invalidPlan.text, /config-test rejected the change/);
 
+  const assertApplied = (result, label) => {
+    assert.equal(result.json.applied, true, `${label}: not applied`);
+    assert.ok(result.json.backupId, `${label}: no backup id`);
+    assert.equal(
+      result.json.verify.hashMatches,
+      true,
+      `${label}: verify.hashMatches is not true (${JSON.stringify(result.json.verify)})`,
+    );
+    assert.equal(result.json.verify.statusOk, true, `${label}: status-get failed after apply`);
+  };
+  const rollbackTo = async (backupId, label) => {
+    const rolledBack = await callTool("kea_config_rollback", {
+      server: serverName,
+      service: "dhcp4",
+      backupId,
+      persist: true,
+    });
+    assert.equal(rolledBack.json.applied, true, `${label}: rollback not applied`);
+    assert.equal(rolledBack.json.verify.hashMatches, true, `${label}: rollback verify failed`);
+  };
+  const configValue = async (path) =>
+    (await callTool("kea_config_get", { server: serverName, service: "dhcp4", path })).json;
+
+  // Global lifetime change.
   const validPlan = await callTool("kea_config_plan", {
     server: serverName,
     service: "dhcp4",
@@ -226,43 +281,80 @@ async function checkServer(serverName, options) {
     planId: validPlan.json.planId,
     persist: true,
   });
-  assert.equal(applied.json.applied, true);
-  assert.ok(applied.json.backupId);
-  const changed = await callTool("kea_config_get", {
-    server: serverName,
-    service: "dhcp4",
-    path: "Dhcp4.valid-lifetime",
-  });
-  assert.equal(changed.json, 2400);
+  assertApplied(applied, "global set_lifetime");
+  assert.equal(await configValue("Dhcp4.valid-lifetime"), 2400);
+  assert.equal(await configValue("Dhcp4.subnet4.0.valid-lifetime"), 2400, "subnet 1 must follow the global lifetime");
+  await rollbackTo(applied.json.backupId, "global set_lifetime");
+  assert.equal(await configValue("Dhcp4.valid-lifetime"), 1800);
 
-  const rollback = await callTool("kea_config_rollback", {
+  // Lifetime of subnet 1 only.
+  const subnetPlan = await callTool("kea_config_plan", {
     server: serverName,
     service: "dhcp4",
-    backupId: applied.json.backupId,
+    ops: [{ type: "set_lifetime", subnetId: 1, lifetime: 2400 }],
+  });
+  const subnetApplied = await callTool("kea_config_apply", {
+    server: serverName,
+    service: "dhcp4",
+    planId: subnetPlan.json.planId,
     persist: true,
   });
-  assert.equal(rollback.json.applied, true);
-  const restored = await callTool("kea_config_get", {
+  assertApplied(subnetApplied, "subnet set_lifetime");
+  assert.equal(await configValue("Dhcp4.valid-lifetime"), 1800, "global lifetime must stay");
+  assert.equal(await configValue("Dhcp4.subnet4.0.valid-lifetime"), 2400);
+  await rollbackTo(subnetApplied.json.backupId, "subnet set_lifetime");
+  assert.equal(await configValue("Dhcp4.subnet4.0.valid-lifetime"), 1800);
+
+  // New subnet, then rollback.
+  const subnetsBefore = await callTool("kea_subnets", { server: serverName, service: "dhcp4" });
+  const addPlan2 = await callTool("kea_config_plan", {
     server: serverName,
     service: "dhcp4",
-    path: "Dhcp4.valid-lifetime",
+    ops: [
+      {
+        type: "add_subnet",
+        id: 2,
+        subnet: "203.0.113.0/24",
+        pools: ["203.0.113.10 - 203.0.113.20"],
+        options: { routers: "203.0.113.1" },
+      },
+    ],
   });
-  assert.equal(restored.json, 1800);
+  const addApplied2 = await callTool("kea_config_apply", {
+    server: serverName,
+    service: "dhcp4",
+    planId: addPlan2.json.planId,
+    persist: true,
+  });
+  assertApplied(addApplied2, "add_subnet");
+  const subnetsWith = await callTool("kea_subnets", { server: serverName, service: "dhcp4" });
+  assert.equal(subnetsWith.json.subnets.length, subnetsBefore.json.subnets.length + 1);
+  assert.ok(subnetsWith.json.subnets.some((entry) => entry.id === 2), "subnet 2 was not added");
+  await rollbackTo(addApplied2.json.backupId, "add_subnet");
+  const subnetsAfter = await callTool("kea_subnets", { server: serverName, service: "dhcp4" });
+  assert.equal(subnetsAfter.json.subnets.length, subnetsBefore.json.subnets.length);
 
   const backups = await callTool("kea_config_backups", { server: serverName });
-  assert.ok(backups.json.backups.length >= 2);
+  assert.ok(backups.json.backups.length >= 6);
 }
 
 try {
-  emit(`kea-mcp end-to-end test against ${KEA3_URL} (kea3) and ${KEA2_URL} (kea2)`);
+  const tested = [];
+  if (RUN_KEA3) tested.push(`${KEA3_URL} (kea3)`);
+  if (RUN_KEA2) tested.push(`${KEA2_URL} (kea2)`);
+  emit(`kea-mcp end-to-end test against ${tested.join(" and ")}`);
   await client.connect(transport);
 
-  await checkServer("kea3", { description: "Kea 3.x direct HTTP control socket", mac: "02:00:00:00:aa:01" });
-  await checkServer("kea2", { description: "Kea 2.x Control Agent", mac: "02:00:00:00:aa:02" });
+  if (RUN_KEA3) {
+    await checkServer("kea3", { description: "Kea 3.x direct HTTP control socket", mac: "02:00:00:00:aa:01" });
+  }
+  if (RUN_KEA2) {
+    await checkServer("kea2", { description: "Kea 2.x Control Agent", mac: "02:00:00:00:aa:02" });
+  }
 
   const auditLines = readFileSync(auditPath, "utf8").trim().split("\n").filter(Boolean);
   emit(`\naudit log entries: ${auditLines.length}`);
-  emit("\nAll end-to-end checks passed for kea3 and kea2.");
+  emit(`\nAll end-to-end checks passed for ${[RUN_KEA3 ? "kea3" : "", RUN_KEA2 ? "kea2" : ""].filter(Boolean).join(" and ")}.`);
 } catch (error) {
   emit(`\nFAILED: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;

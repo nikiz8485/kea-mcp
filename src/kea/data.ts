@@ -11,16 +11,39 @@ export function daemonKey(service: ToolService): "Dhcp4" | "Dhcp6" {
   return service === "dhcp4" ? "Dhcp4" : "Dhcp6";
 }
 
-export async function fetchConfigArguments(
+/** Returns a shallow copy of a config-get document without Kea's top-level "hash" key. */
+export function stripHash(doc: Record<string, unknown>): Record<string, unknown> {
+  const { hash: _hash, ...rest } = doc;
+  return rest;
+}
+
+export interface ConfigWithHash {
+  /** The configuration document without the "hash" key (usable for config-test / config-set). */
+  config: Record<string, unknown>;
+  /** Kea's own hash of the running configuration, when Kea (2.4 or newer) reports one. */
+  hash?: string;
+}
+
+export async function fetchConfigWithHash(
   client: KeaClient,
   service: ToolService,
-): Promise<Record<string, unknown>> {
+): Promise<ConfigWithHash> {
   const response = await client.command(service, "config-get");
   const args = response.arguments;
   if (args === null || typeof args !== "object" || Array.isArray(args)) {
     throw new Error(`config-get returned no configuration object for ${service}`);
   }
-  return args as Record<string, unknown>;
+  const doc = args as Record<string, unknown>;
+  const hash = typeof doc.hash === "string" && doc.hash.length > 0 ? doc.hash : undefined;
+  return { config: stripHash(doc), ...(hash !== undefined ? { hash } : {}) };
+}
+
+/** Returns the config-get document without the "hash" key. */
+export async function fetchConfigArguments(
+  client: KeaClient,
+  service: ToolService,
+): Promise<Record<string, unknown>> {
+  return (await fetchConfigWithHash(client, service)).config;
 }
 
 export function daemonConfig(
@@ -51,13 +74,28 @@ function asRecordArray(value: unknown): Record<string, unknown>[] {
   );
 }
 
+/**
+ * Returns every subnet object of a daemon section by reference: the top-level
+ * subnet4/subnet6 array first, then the subnets inside shared-networks.
+ */
+export function allSubnets(
+  daemon: Record<string, unknown>,
+  service: ToolService,
+): Record<string, unknown>[] {
+  const key = service === "dhcp4" ? "subnet4" : "subnet6";
+  const subnets = asRecordArray(daemon[key]);
+  for (const network of asRecordArray(daemon["shared-networks"])) {
+    subnets.push(...asRecordArray(network[key]));
+  }
+  return subnets;
+}
+
 export function subnetConfigs(
   configDoc: Record<string, unknown>,
   service: ToolService,
 ): SubnetConfig[] {
   const daemon = daemonConfig(configDoc, service);
-  const key = service === "dhcp4" ? "subnet4" : "subnet6";
-  const rawSubnets = asRecordArray(daemon[key]);
+  const rawSubnets = allSubnets(daemon, service);
   return rawSubnets.map((raw) => {
     const pools: string[] = [];
     for (const poolEntry of asRecordArray(raw.pools)) {
@@ -102,8 +140,8 @@ export function normalizeLease(
 ): NormalizedLease {
   const ip = typeof lease["ip-address"] === "string" ? lease["ip-address"] : "";
   const stateCode = typeof lease.state === "number" ? lease.state : 0;
-  const validLifetime =
-    typeof lease["valid-lifetime"] === "number" ? lease["valid-lifetime"] : undefined;
+  const validLifetimeRaw = lease["valid-lft"] ?? lease["valid-lifetime"];
+  const validLifetime = typeof validLifetimeRaw === "number" ? validLifetimeRaw : undefined;
   const cltt = typeof lease.cltt === "number" ? lease.cltt : undefined;
   const subnetIdRaw = lease["subnet-id"];
   const subnetId =
@@ -235,64 +273,125 @@ export interface ReservationList {
   reservations: Record<string, unknown>[];
 }
 
-function extractReservations(response: KeaResult): {
-  reservations: Record<string, unknown>[];
-  next: string | number | undefined;
-} {
-  if (response.result === 3) return { reservations: [], next: undefined };
-  const args = response.arguments;
-  if (args === null || args === undefined) return { reservations: [], next: undefined };
-  if (Array.isArray(args)) return { reservations: asRecordArray(args), next: undefined };
-  if (typeof args !== "object") return { reservations: [], next: undefined };
-  const record = args as Record<string, unknown>;
-  const reservations = Array.isArray(record.reservations)
-    ? asRecordArray(record.reservations)
-    : Array.isArray(record.hosts)
-      ? asRecordArray(record.hosts)
-      : typeof record["ip-address"] === "string"
-        ? [record]
-        : [];
-  const nextRaw = record.next ?? record.from;
-  const next = typeof nextRaw === "string" || typeof nextRaw === "number" ? nextRaw : undefined;
-  return { reservations, next };
+/** True when the daemon section configures a hosts database (hosts-database or hosts-databases). */
+export function hasHostsDatabase(daemon: Record<string, unknown>): boolean {
+  const single = daemon["hosts-database"];
+  if (single !== null && typeof single === "object" && !Array.isArray(single)) return true;
+  return Array.isArray(daemon["hosts-databases"]) && daemon["hosts-databases"].length > 0;
 }
 
+/** True when two reservation objects (of any shape) describe the same host entry. */
+export function sameReservation(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  if (a["ip-address"] !== b["ip-address"]) return false;
+  const identifiers = ["hw-address", "duid", "client-id", "circuit-id", "flex-id"];
+  for (const key of identifiers) {
+    const left = a[key];
+    const right = b[key];
+    if (typeof left === "string" || typeof right === "string") {
+      if (typeof left !== "string" || typeof right !== "string") return false;
+      if (left.toLowerCase().replace(/[:-]/g, "") !== right.toLowerCase().replace(/[:-]/g, "")) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+interface ReservationCursor {
+  from: number | string;
+  sourceIndex: number | string;
+}
+
+function extractReservationPage(response: KeaResult): {
+  hosts: Record<string, unknown>[];
+  next: ReservationCursor | undefined;
+} {
+  if (response.result === 3) return { hosts: [], next: undefined };
+  const args = response.arguments;
+  if (args === null || typeof args !== "object" || Array.isArray(args)) {
+    return { hosts: [], next: undefined };
+  }
+  const record = args as Record<string, unknown>;
+  const hosts = asRecordArray(record.hosts);
+  const next = record.next;
+  if (next === null || typeof next !== "object" || Array.isArray(next)) {
+    return { hosts, next: undefined };
+  }
+  const nextRecord = next as Record<string, unknown>;
+  const from = nextRecord.from;
+  const sourceIndex = nextRecord["source-index"];
+  if (
+    (typeof from !== "number" && typeof from !== "string") ||
+    (typeof sourceIndex !== "number" && typeof sourceIndex !== "string")
+  ) {
+    return { hosts, next: undefined };
+  }
+  return { hosts, next: { from, sourceIndex } };
+}
+
+const RESERVATION_PAGE_SIZE = 500;
+const RESERVATION_MAX_PAGES = 10_000;
+
+/** Reads all reservations of a subnet with reservation-get-page, following the "next" cursor. */
+async function pageReservations(
+  client: KeaClient,
+  service: ToolService,
+  subnetId: number,
+): Promise<Record<string, unknown>[]> {
+  const hosts: Record<string, unknown>[] = [];
+  let cursor: ReservationCursor = { from: 0, sourceIndex: 0 };
+  for (let page = 0; page < RESERVATION_MAX_PAGES; page += 1) {
+    const response = await client.command(service, "reservation-get-page", {
+      "subnet-id": subnetId,
+      limit: RESERVATION_PAGE_SIZE,
+      from: cursor.from,
+      "source-index": cursor.sourceIndex,
+    });
+    const batch = extractReservationPage(response);
+    if (response.result === 3 || batch.hosts.length === 0) return hosts;
+    hosts.push(...batch.hosts);
+    const next = batch.next;
+    if (next === undefined) return hosts;
+    if (next.from === cursor.from && next.sourceIndex === cursor.sourceIndex) return hosts;
+    cursor = next;
+  }
+  throw new Error(
+    `reservation-get-page for subnet ${subnetId} did not finish after ${RESERVATION_MAX_PAGES} pages`,
+  );
+}
+
+/**
+ * Lists all reservations of a subnet. With host_cmds loaded this pages through
+ * reservation-get-page (which includes config-file reservations); config-file
+ * reservations that the listing does not contain are added, so the result always
+ * covers the database and the configuration file.
+ */
 export async function listSubnetReservations(
   client: KeaClient,
   service: ToolService,
   subnetId: number,
   configDoc?: Record<string, unknown>,
 ): Promise<ReservationList> {
+  const doc = configDoc ?? (await fetchConfigArguments(client, service));
+  const fromConfig = subnetConfigs(doc, service)
+    .filter((subnet) => subnet.id === subnetId)
+    .flatMap((subnet) => subnet.reservations);
+
   if (await hostCmdsAvailable(client, service)) {
     try {
-      const reservations: Record<string, unknown>[] = [];
-      let from: string | number = "start";
-      for (let page = 0; page < 50; page += 1) {
-        const args: Record<string, unknown> = { "subnet-id": subnetId, limit: 500 };
-        if (from !== "start") args.from = from;
-        const response = await client.command(service, "reservation-get-page", args);
-        if (response.result === 3) break;
-        const batch = extractReservations(response);
-        reservations.push(...batch.reservations);
-        if (batch.next === undefined || batch.next === from || batch.reservations.length === 0) break;
-        from = batch.next;
-      }
-      return { source: "host_cmds", reservations };
+      const listed = await pageReservations(client, service, subnetId);
+      const missing = fromConfig.filter(
+        (entry) => !listed.some((host) => sameReservation(host, entry)),
+      );
+      return { source: "host_cmds", reservations: [...listed, ...missing] };
     } catch (error) {
       if (!isUnsupportedHookError(error)) throw error;
     }
   }
-
-  const doc = configDoc ?? (await fetchConfigArguments(client, service));
-  const daemon = daemonConfig(doc, service);
-  const fromSubnets = subnetConfigs(doc, service)
-    .filter((subnet) => subnet.id === subnetId)
-    .flatMap((subnet) => subnet.reservations);
-  const topLevel = asRecordArray(daemon.reservations).filter((entry) => {
-    const id = entry["subnet-id"];
-    return id !== undefined && Number(id) === subnetId;
-  });
-  return { source: "config", reservations: [...fromSubnets, ...topLevel] };
+  return { source: "config", reservations: fromConfig };
 }
 
 export interface StatRow {
