@@ -99,10 +99,8 @@ the expected results for `config-test`, and validates fixture files under
 runs the capture without `--verify` and uploads `test/fixtures/kea` and the
 end-to-end transcript as the `kea-integration-output` artifact.
 
-Note: `docs/e2e-transcript.md` in this checkout was generated over stdio
-against local mock Kea endpoints because Docker was unavailable in that
-environment. Run the commands above with Docker to regenerate it from real Kea
-containers.
+`docs/e2e-transcript.md` is taken from that artifact, with confirm tokens
+shortened.
 
 ## Environment variables
 

@@ -222,11 +222,9 @@ Every tool accepts optional `server` and `service` (`dhcp4` default, or
 
 ## Example output
 
-The following is an excerpt from [`docs/e2e-transcript.md`](docs/e2e-transcript.md).
-That transcript was recorded over stdio with `dist/index.js` and
-`test/integration/mcp-e2e.mjs` against the local mock Kea endpoints (Docker was
-not available in the recording environment). A run against real Kea containers
-uses the same script through `test/integration/up.sh`.
+Excerpts from [`docs/e2e-transcript.md`](docs/e2e-transcript.md), recorded in
+GitHub Actions against real Kea 3.0.5 and 2.6.3 servers in Docker. The server
+returns compact JSON; it is indented here.
 
 `kea_subnets`:
 
@@ -239,57 +237,78 @@ uses the same script through `test/integration/up.sh`.
     {
       "id": 1,
       "subnet": "192.0.2.0/24",
-      "pools": ["192.0.2.100 - 192.0.2.120"],
+      "pools": [
+        "192.0.2.100-192.0.2.200"
+      ],
       "reservations": 1,
       "utilization": {
-        "total": 21,
-        "assigned": 2,
-        "declined": 1,
-        "free": 18,
-        "percent": 14.3
+        "total": 101,
+        "assigned": 5,
+        "declined": 0,
+        "free": 96,
+        "percent": 5
       }
     }
   ]
 }
 ```
 
-Invalid change rejected by `config-test`:
+Invalid change rejected by Kea's `config-test`:
 
 ```text
 > kea_config_plan {"server":"kea3","service":"dhcp4","patch":[{"op":"add","path":"/Dhcp4/definitely-invalid-parameter","value":true}]}
-Error: config-test rejected the change: Dhcp4: unknown parameter definitely-invalid-parameter
+Error: config-test rejected the change: unsupported global configuration parameter: definitely-invalid-parameter (<string>:1:3503)
 ```
 
-Valid plan, apply and rollback:
+Plan and apply a new subnet:
 
-```json
+```text
+> kea_config_plan {"server":"kea3","service":"dhcp4","ops":[{"type":"add_subnet","id":2,"subnet":"203.0.113.0/24","pools":["203.0.113.10 - 203.0.113.20"],"options":{"routers":"203.0.113.1"}}]}
 {
   "server": "kea3",
   "service": "dhcp4",
-  "planId": "8fa96c20de8ad3e1acabe662",
-  "baseHash": "02b261a263194cfd95b1dec22cc84dece6213a66f4e58f9ac1babc2d725afd31",
-  "configTest": { "ok": true, "result": 0, "text": "Configuration seems sane." },
-  "diff": ["~ /Dhcp4/valid-lifetime: 1800 -> 2400"],
+  "planId": "a248e487bbbb5047bb588897",
+  "baseHash": "9f68254e1deb4a8c8d7d7c660446ca8427563233bba55aa11c3e5582d2c68268",
+  "configTest": {
+    "ok": true,
+    "result": 0,
+    "text": "Configuration seems sane. Control-socket, hook-libraries, and D2 configuration were sanity checked, but not applied."
+  },
+  "diff": [
+    "+ /Dhcp4/subnet4/1: {\"id\":2,\"subnet\":\"203.0.113.0/24\",\"pools\":[{\"pool\":\"203.0.113.10 - 203.0.113.20\"}],\"option-data\":[{\"name\":\"routers\",\"data\":\"203.0.113.1\"}]}"
+  ],
   "risks": [],
+  "expiresAt": "2026-12-23T07:59:46.244Z",
   "next": "call kea_config_apply with this planId (persist defaults to true)"
 }
-```
 
-```json
+> kea_config_apply {"server":"kea3","service":"dhcp4","planId":"a248e487bbbb5047bb588897","persist":true}
 {
   "applied": true,
   "server": "kea3",
   "service": "dhcp4",
-  "planId": "8fa96c20de8ad3e1acabe662",
-  "backupId": "2026-12-16T14-29-10-406Z-bbd5c8.json",
-  "verify": { "statusOk": true, "hashMatches": true },
-  "persisted": { "requested": true, "ok": true, "result": 0 },
-  "afterHash": "e030a11851c5f3766cc6495e589202c69c6e7a213a6ab4b9b522ce61500431a5"
+  "planId": "a248e487bbbb5047bb588897",
+  "backupId": "2026-12-23T07-29-46-248Z-edbc3f.json",
+  "configTest": {
+    "ok": true,
+    "result": 0,
+    "text": "Configuration seems sane. Control-socket, hook-libraries, and D2 configuration were sanity checked, but not applied."
+  },
+  "verify": {
+    "statusOk": true,
+    "hashMatches": true,
+    "method": "kea-hash"
+  },
+  "persisted": {
+    "requested": true,
+    "ok": true,
+    "result": 0
+  },
+  "afterHash": "e5396479cb5e3b597553a1ca2b01c8bfc0c01ea5073384867a662fec86bf565e"
 }
 ```
 
-After `kea_config_rollback` with that backup id, `kea_config_get` with
-`path: "Dhcp4.valid-lifetime"` returns `1800` again.
+`kea_config_rollback` with that `backupId` removes the subnet again.
 
 ## Result codes and errors
 
@@ -326,9 +345,9 @@ end-to-end script) and run in GitHub Actions.
 
 ## Limits
 
-- Unit tests are offline against a mock Kea server. Real Kea integration is
-  defined in `test/integration/` and runs in CI with Docker; it could not be run
-  in the environment that produced `docs/e2e-transcript.md`.
+- Unit tests are offline against a mock Kea server. Behaviour
+  against real Kea (3.0.5 and 2.6.3, DHCPv4) is checked by the Docker
+  integration tests in CI.
 - DHCPv4 is the primary tested path. DHCPv6 lease lookup, listing and subnet
   tools use the corresponding `lease6-*` commands and `stat-lease6-get`, but
   have not been tested against a real Kea DHCPv6 server. `kea_find_free_ip`
