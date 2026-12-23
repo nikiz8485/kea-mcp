@@ -219,10 +219,10 @@ test("detectCapabilities reports missing hooks when commands are absent", async 
   const fake = new FakeKea({
     handler: (req) => {
       if (req.body?.command === "version-get") {
-        return { result: 0, arguments: { extended: "2.6.3" } };
+        return { result: 0, arguments: { extended: "2.6.3 (tarball)\npremium: no" } };
       }
       if (req.body?.command === "list-commands") {
-        return { result: 0, arguments: ["config-get", "status-get", "version-get"] };
+        return { result: 0, arguments: ["config-get", "leases-reclaim", "statistic-get-all", "status-get", "version-get"] };
       }
       return { result: 2, text: "unsupported" };
     },

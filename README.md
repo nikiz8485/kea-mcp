@@ -143,7 +143,7 @@ Every tool accepts optional `server` and `service` (`dhcp4` default, or
 
 | Tool | Description |
 | --- | --- |
-| `kea_servers` | List configured servers with reachability, Kea version, capabilities and hook detection (`lease_cmds`, `host_cmds`, `stat_cmds`, `ha`). |
+| `kea_servers` | List configured servers with reachability and, per service, the Kea version and detected hooks (`lease_cmds`, `host_cmds`, `stat_cmds`, `ha`). |
 | `kea_status` | Run `status-get` and return daemon status, uptime and lease counts. |
 | `kea_config_get` | Run `config-get` with secrets redacted; optional dotted `path` such as `Dhcp4.subnet4`. |
 | `kea_lease_find` | Find a lease by `ip`, `mac`, `hostname`, `clientId` or `duid`; returns normalized leases (ip, mac, hostname, subnet, state, valid lifetime, expiry). |
@@ -363,8 +363,8 @@ end-to-end script) and run in GitHub Actions.
 - `kea_config_get` redacts by key name; secrets stored under other key names
   are not detected. Backup files contain the full configuration, including
   secrets, and are written with mode `0600`.
-- Capability detection infers hooks from `list-commands` (`lease*`,
-  `reservation*`, `statistic*`/`stat-*`, `ha-*`).
+- Capability detection infers hooks from `list-commands` (`lease4-*`/`lease6-*`,
+  `reservation*`, `stat-*`, `ha-*`).
 - Only `dhcp4` and `dhcp6` are selectable as tool `service`; the client
   supports `d2` and `ca` as well.
 

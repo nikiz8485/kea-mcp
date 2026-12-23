@@ -3,7 +3,7 @@ import { z } from "zod";
 import { resolveServerName, type ServerConfig } from "../config.js";
 import {
   detectCapabilities,
-  type KeaCapabilities,
+  type KeaHooks,
   type KeaService,
 } from "../kea/client.js";
 import { compactJson, defineTool, type ToolContext } from "./types.js";
@@ -23,7 +23,7 @@ const inputSchema = {
 interface ServiceProbe {
   reachable: boolean;
   version?: string | null;
-  capabilities?: KeaCapabilities;
+  hooks?: KeaHooks;
   error?: string;
 }
 
@@ -41,7 +41,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     name: "kea_servers",
     title: "List Kea servers",
     description:
-      "List configured Kea servers with reachability, Kea version and detected hook capabilities (lease_cmds, host_cmds, stat_cmds, ha).",
+      "List configured Kea servers with reachability, and per service the Kea version and detected hooks (lease_cmds, host_cmds, stat_cmds, ha).",
     inputSchema,
     handler: async (args) => {
       const names =
@@ -55,7 +55,6 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const client = ctx.client(name);
         const services: Record<string, ServiceProbe> = {};
         let topVersion: string | null | undefined;
-        let topCapabilities: KeaCapabilities | undefined;
         let anyReachable = false;
 
         for (const service of servicesToProbe(serverConfig)) {
@@ -65,11 +64,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             services[service] = {
               reachable: true,
               version: capabilities.version,
-              capabilities,
+              hooks: capabilities.hooks,
             };
             anyReachable = true;
             if (topVersion === undefined) topVersion = capabilities.version;
-            if (topCapabilities === undefined) topCapabilities = capabilities;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             services[service] = { reachable: false, error: message };
@@ -84,7 +82,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             services.ca = {
               reachable: true,
               version: capabilities.version,
-              capabilities,
+              hooks: capabilities.hooks,
             };
             anyReachable = true;
           } catch (error) {
@@ -97,7 +95,6 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           name,
           reachable: anyReachable,
           version: topVersion ?? null,
-          capabilities: topCapabilities ?? null,
           services,
         });
       }

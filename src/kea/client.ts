@@ -361,12 +361,19 @@ function emptyHooks(): KeaHooks {
 }
 
 function detectHooks(commands: string[]): KeaHooks {
+  // "leases-reclaim" and "statistic-*" are built into Kea and say nothing about hooks.
   return {
-    lease_cmds: commands.some((name) => name.startsWith("lease")),
+    lease_cmds: commands.some((name) => /^lease[46]-/.test(name)),
     host_cmds: commands.some((name) => name.startsWith("reservation")),
-    stat_cmds: commands.some((name) => name.startsWith("statistic") || name.startsWith("stat-")),
+    stat_cmds: commands.some((name) => name.startsWith("stat-")),
     ha: commands.some((name) => name.startsWith("ha-")),
   };
+}
+
+/** "3.0.5 (3.0.5 (... apk))\npremium: yes ..." -> "3.0.5" */
+function shortVersion(text: string): string {
+  const firstLine = text.trim().split("\n")[0] as string;
+  return firstLine.split(" (")[0] as string;
 }
 
 async function queryCapabilities(
@@ -380,6 +387,7 @@ async function queryCapabilities(
     if (args && typeof args.extended === "string") version = args.extended;
     else if (args && typeof args.version === "string") version = args.version;
     else if (typeof response.text === "string") version = response.text;
+    if (version !== null) version = shortVersion(version);
   } catch {
     version = null;
   }

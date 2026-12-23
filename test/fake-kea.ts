@@ -27,6 +27,7 @@ export function defaultKeaHandler(req: RecordedRequest): unknown {
         arguments: [
           "config-get",
           "status-get",
+          "stat-lease4-get",
           "version-get",
           "list-commands",
           "lease4-get",

@@ -86,7 +86,7 @@ test("MCP client lists tools, calls status/config and writes audit log", async (
     assert.equal(serversJson.servers[0]?.name, "main");
     assert.equal(serversJson.servers[0]?.reachable, true);
     assert.equal(serversJson.servers[0]?.version, "3.0.5");
-    assert.equal(serversJson.servers[0]?.capabilities.hooks.lease_cmds, true);
+    assert.equal(serversJson.servers[0]?.services.dhcp4.hooks.lease_cmds, true);
 
     const badPath = await client.callTool({
       name: "kea_config_get",
