@@ -13,7 +13,7 @@ management API to MCP clients such as Claude Code and Claude Desktop over stdio.
 
 ## Status
 
-v0.1.0. Unit tests run offline against a stateful mock Kea server. Docker
+v0.1.1. Unit tests run offline against a stateful mock Kea server. Docker
 integration tests with real Kea 2.6 and Kea 3.0 are in `test/integration/` and
 run in GitHub Actions; see [Limits](#limits) for what has not been verified yet.
 
@@ -26,13 +26,11 @@ run in GitHub Actions; see [Limits](#limits) for what has not been verified yet.
 
 ## Install and run
 
-```bash
-npx kea-mcp --help
-```
-
-`npx kea-mcp` works after the npm release. Until then, run from source:
+kea-mcp is not on npm yet, so run it from source:
 
 ```bash
+git clone https://github.com/nikiz8485/kea-mcp.git
+cd kea-mcp
 npm install
 npm run build
 node dist/index.js --help
@@ -43,12 +41,10 @@ Use it from an MCP client over stdio.
 ### Claude Code
 
 ```bash
-claude mcp add kea -- npx kea-mcp
+claude mcp add kea -- node /path/to/kea-mcp/dist/index.js
 ```
 
 Set the `KEA_*` environment variables for the server (or use `KEA_MCP_CONFIG`).
-For the source checkout, use `claude mcp add kea -- node dist/index.js` and
-provide the same environment variables.
 
 ### Claude Desktop
 
@@ -56,8 +52,8 @@ provide the same environment variables.
 {
   "mcpServers": {
     "kea": {
-      "command": "npx",
-      "args": ["-y", "kea-mcp"],
+      "command": "node",
+      "args": ["/path/to/kea-mcp/dist/index.js"],
       "env": {
         "KEA_URL": "http://10.0.0.2:8000",
         "KEA_DHCP4_URL": "http://10.0.0.2:8004",
